@@ -1,7 +1,10 @@
 """Event management use cases."""
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.clock import Clock
+from app.errors import ConflictError, DomainError
 from app.models import Event
 from app.schemas import EventCreate
 
@@ -12,8 +15,32 @@ class EventService:
         self.clock = clock
 
     def create(self, data: EventCreate) -> Event:
+        self._ensure_in_future(data.starts_at)
+        self._ensure_code_is_free(data.event_code)
+
         event = Event(**data.model_dump())
         self.db.add(event)
-        self.db.commit()
+        self._commit_or_conflict(data.event_code)
         self.db.refresh(event)
         return event
+
+    def list_all(self) -> list[Event]:
+        return list(self.db.scalars(select(Event)))
+
+    # --- rules -------------------------------------------------------------
+
+    def _ensure_in_future(self, starts_at) -> None:
+        if starts_at <= self.clock.now():
+            raise DomainError("Event date and time must be in the future")
+
+    def _ensure_code_is_free(self, code: str) -> None:
+        if self.db.scalar(select(Event.id).where(Event.event_code == code)) is not None:
+            raise ConflictError(f"Event code '{code}' already exists")
+
+    def _commit_or_conflict(self, code: str) -> None:
+        """Commit, translating a unique-constraint race into a clean 409."""
+        try:
+            self.db.commit()
+        except IntegrityError:
+            self.db.rollback()
+            raise ConflictError(f"Event code '{code}' already exists")

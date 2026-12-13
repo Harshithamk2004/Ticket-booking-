@@ -49,6 +49,8 @@ class TokenResponse(BaseModel):
 # --- events -------------------------------------------------------------
 
 class EventCreate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     event_code: str = Field(min_length=1, max_length=50)
     name: str = Field(min_length=1, max_length=200)
     venue: str = Field(min_length=1, max_length=200)
@@ -58,6 +60,11 @@ class EventCreate(BaseModel):
     seats_available: int = Field(ge=0)
 
     _normalise_starts_at = field_validator("starts_at")(_as_utc)
+
+    @field_validator("event_code")
+    @classmethod
+    def _upper_code(cls, value: str) -> str:
+        return value.upper()
 
 
 class EventOut(BaseModel):
