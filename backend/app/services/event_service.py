@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from app.clock import Clock
 from app.errors import ConflictError, DomainError, NotFoundError
 from app.models import Event
-from app.schemas import EventCreate
+from app.schemas import EventCreate, EventUpdate
 
 
 class EventService:
@@ -38,6 +38,26 @@ class EventService:
         if event is None:
             raise NotFoundError("Event not found")
         return event
+
+    def update(self, event_id: int, data: EventUpdate) -> Event:
+        event = self.get(event_id)
+        changes = data.model_dump(exclude_unset=True)
+
+        if "starts_at" in changes:
+            self._ensure_in_future(changes["starts_at"])
+        if "event_code" in changes and changes["event_code"] != event.event_code:
+            self._ensure_code_is_free(changes["event_code"])
+
+        for field, value in changes.items():
+            setattr(event, field, value)
+        self._commit_or_conflict(event.event_code)
+        self.db.refresh(event)
+        return event
+
+    def delete(self, event_id: int) -> None:
+        event = self.get(event_id)
+        self.db.delete(event)
+        self.db.commit()
 
     # --- rules -------------------------------------------------------------
 

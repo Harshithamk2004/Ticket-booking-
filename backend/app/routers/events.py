@@ -6,7 +6,7 @@ from app.clock import Clock, get_clock
 from app.database import get_db
 from app.deps import get_current_user, require_admin
 from app.models import Event
-from app.schemas import EventCreate, EventOut
+from app.schemas import EventCreate, EventOut, EventUpdate
 from app.services.event_service import EventService
 
 router = APIRouter(prefix="/api/events", tags=["events"])
@@ -34,3 +34,17 @@ def list_events(service: EventService = Depends(get_event_service)) -> list[Even
 @router.get("/{event_id}", response_model=EventOut, dependencies=[Depends(get_current_user)])
 def get_event(event_id: int, service: EventService = Depends(get_event_service)) -> Event:
     return service.get(event_id)
+
+
+@router.put("/{event_id}", response_model=EventOut, dependencies=[Depends(require_admin)])
+def update_event(
+    event_id: int, payload: EventUpdate, service: EventService = Depends(get_event_service)
+) -> Event:
+    return service.update(event_id, payload)
+
+
+@router.delete(
+    "/{event_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_admin)]
+)
+def delete_event(event_id: int, service: EventService = Depends(get_event_service)) -> None:
+    service.delete(event_id)
