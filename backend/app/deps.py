@@ -4,8 +4,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.errors import AuthenticationError
-from app.models import User
+from app.errors import AuthenticationError, PermissionDeniedError
+from app.models import Role, User
 from app.security import InvalidTokenError, decode_access_token
 
 _bearer = HTTPBearer(auto_error=False)
@@ -27,4 +27,11 @@ def get_current_user(
     user = db.get(User, user_id)
     if user is None:
         raise AuthenticationError("Invalid or expired token")
+    return user
+
+
+def require_admin(user: User = Depends(get_current_user)) -> User:
+    """Allow the request only for admin users (401 if anonymous, 403 if not admin)."""
+    if user.role != Role.ADMIN:
+        raise PermissionDeniedError("Admin privileges required")
     return user

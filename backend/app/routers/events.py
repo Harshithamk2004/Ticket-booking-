@@ -1,0 +1,26 @@
+"""Event endpoints. All require authentication; writes require admin."""
+from fastapi import APIRouter, Depends, status
+from sqlalchemy.orm import Session
+
+from app.clock import Clock, get_clock
+from app.database import get_db
+from app.deps import require_admin
+from app.models import Event
+from app.schemas import EventCreate, EventOut
+from app.services.event_service import EventService
+
+router = APIRouter(prefix="/api/events", tags=["events"])
+
+
+def get_event_service(db: Session = Depends(get_db), clock: Clock = Depends(get_clock)) -> EventService:
+    return EventService(db, clock)
+
+
+@router.post(
+    "",
+    response_model=EventOut,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_admin)],
+)
+def create_event(payload: EventCreate, service: EventService = Depends(get_event_service)) -> Event:
+    return service.create(payload)

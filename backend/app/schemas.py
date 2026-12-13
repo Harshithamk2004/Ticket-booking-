@@ -1,8 +1,24 @@
 """Request / response schemas (the API contract)."""
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Annotated
 
-from app.models import Role
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, PlainSerializer, field_validator
 
+from app.models import Category, Role
+
+# Money is handled as Decimal internally and serialised as a JSON number.
+Money = Annotated[Decimal, PlainSerializer(float, return_type=float)]
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Treat naive datetimes as UTC; convert aware ones to UTC."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+# --- auth ---------------------------------------------------------------
 
 class RegisterRequest(BaseModel):
     name: str = Field(min_length=1, max_length=100)
@@ -28,3 +44,30 @@ class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     user: UserOut
+
+
+# --- events -------------------------------------------------------------
+
+class EventCreate(BaseModel):
+    event_code: str = Field(min_length=1, max_length=50)
+    name: str = Field(min_length=1, max_length=200)
+    venue: str = Field(min_length=1, max_length=200)
+    category: Category
+    starts_at: datetime
+    ticket_price: Decimal = Field(ge=0, max_digits=10, decimal_places=2)
+    seats_available: int = Field(ge=0)
+
+    _normalise_starts_at = field_validator("starts_at")(_as_utc)
+
+
+class EventOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    event_code: str
+    name: str
+    venue: str
+    category: Category
+    starts_at: datetime
+    ticket_price: Money
+    seats_available: int
