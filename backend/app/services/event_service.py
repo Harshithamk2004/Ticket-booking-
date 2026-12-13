@@ -4,7 +4,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.clock import Clock
-from app.errors import ConflictError, DomainError
+from app.errors import ConflictError, DomainError, NotFoundError
 from app.models import Event
 from app.schemas import EventCreate
 
@@ -24,8 +24,20 @@ class EventService:
         self.db.refresh(event)
         return event
 
-    def list_all(self) -> list[Event]:
-        return list(self.db.scalars(select(Event)))
+    def list_upcoming(self) -> list[Event]:
+        """Events that have not started yet, soonest first."""
+        query = (
+            select(Event)
+            .where(Event.starts_at > self.clock.now())
+            .order_by(Event.starts_at, Event.id)
+        )
+        return list(self.db.scalars(query))
+
+    def get(self, event_id: int) -> Event:
+        event = self.db.get(Event, event_id)
+        if event is None:
+            raise NotFoundError("Event not found")
+        return event
 
     # --- rules -------------------------------------------------------------
 

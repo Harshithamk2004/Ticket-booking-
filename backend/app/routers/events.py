@@ -28,4 +28,9 @@ def create_event(payload: EventCreate, service: EventService = Depends(get_event
 
 @router.get("", response_model=list[EventOut], dependencies=[Depends(get_current_user)])
 def list_events(service: EventService = Depends(get_event_service)) -> list[Event]:
-    return service.list_all()
+    return service.list_upcoming()
+
+
+@router.get("/{event_id}", response_model=EventOut, dependencies=[Depends(get_current_user)])
+def get_event(event_id: int, service: EventService = Depends(get_event_service)) -> Event:
+    return service.get(event_id)
