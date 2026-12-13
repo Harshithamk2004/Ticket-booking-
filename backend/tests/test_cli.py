@@ -33,7 +33,7 @@ def test_create_admin_promotes_an_existing_user_keeping_their_password(client, a
     assert body["user"]["role"] == "admin"
 
 
-def test_create_admin_for_new_email_needs_name_and_password(app, capsys):
+def test_create_admin_for_new_email_needs_name_and_password(client, app, capsys):
     exit_code = main(
         ["create-admin", "--email", "new@example.com"], session_factory=app.state.session_factory
     )
