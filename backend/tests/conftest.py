@@ -5,13 +5,17 @@ are isolated from each other and from the developer's local database.
 Time is controlled through a ``FrozenClock`` so date-based rules (upcoming
 events, past events, cancellation deadlines) are deterministic.
 """
+import os
 from datetime import datetime, timedelta, timezone
 
-import pytest
-from fastapi.testclient import TestClient
+# Cheap password hashing in tests; must be set before the app is imported.
+os.environ.setdefault("BCRYPT_ROUNDS", "4")
 
-from app.main import create_app
-from app.models import Role, User
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+from app.main import create_app  # noqa: E402
+from app.models import Role, User  # noqa: E402
 
 NOW = datetime(2027, 1, 1, 10, 0, tzinfo=timezone.utc)
 
@@ -93,3 +97,10 @@ def event_payload(**overrides) -> dict:
     }
     payload.update(overrides)
     return payload
+
+
+def create_event(client, headers, **overrides) -> dict:
+    """Create an event through the API and return its JSON body."""
+    response = client.post("/api/events", json=event_payload(**overrides), headers=headers)
+    assert response.status_code == 201, response.text
+    return response.json()

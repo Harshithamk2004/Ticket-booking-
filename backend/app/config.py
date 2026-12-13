@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     jwt_secret: str = "dev-only-secret-change-me-in-production-0000"
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 60
+    # Cost factor for password hashing. Tests lower it to stay fast.
+    bcrypt_rounds: int = 12
     cors_origins: list[str] = ["http://localhost:5173"]
 
 

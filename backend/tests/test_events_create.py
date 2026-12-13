@@ -1,4 +1,6 @@
 """POST /api/events (admin only)."""
+import pytest
+
 from tests.conftest import event_payload
 
 
@@ -71,9 +73,6 @@ def test_rejected_duplicate_does_not_create_an_event(client, admin_headers):
 
 
 # --- field validation -----------------------------------------------------
-
-import pytest  # noqa: E402
-
 
 @pytest.mark.parametrize(
     "overrides",

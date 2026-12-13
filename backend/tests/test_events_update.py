@@ -3,15 +3,12 @@
 Updates are partial: only the fields sent are changed. Seat counts are not
 editable here; they change through bookings and POST /add-seats.
 """
-from tests.conftest import event_payload
+from tests.conftest import create_event
 
-
-def create(client, headers, **overrides):
-    return client.post("/api/events", json=event_payload(**overrides), headers=headers).json()
 
 
 def test_admin_can_update_event_details(client, admin_headers):
-    event = create(client, admin_headers)
+    event = create_event(client, admin_headers)
 
     response = client.put(
         f"/api/events/{event['id']}",
@@ -31,7 +28,7 @@ def test_admin_can_update_event_details(client, admin_headers):
 
 
 def test_update_is_persisted(client, admin_headers):
-    event = create(client, admin_headers)
+    event = create_event(client, admin_headers)
     client.put(f"/api/events/{event['id']}", json={"category": "theatre"}, headers=admin_headers)
 
     fetched = client.get(f"/api/events/{event['id']}", headers=admin_headers).json()
@@ -40,7 +37,7 @@ def test_update_is_persisted(client, admin_headers):
 
 
 def test_regular_user_cannot_update_event(client, admin_headers, user_headers):
-    event = create(client, admin_headers)
+    event = create_event(client, admin_headers)
 
     response = client.put(f"/api/events/{event['id']}", json={"name": "X"}, headers=user_headers)
 
@@ -48,7 +45,7 @@ def test_regular_user_cannot_update_event(client, admin_headers, user_headers):
 
 
 def test_update_requires_authentication(client, admin_headers):
-    event = create(client, admin_headers)
+    event = create_event(client, admin_headers)
 
     assert client.put(f"/api/events/{event['id']}", json={"name": "X"}).status_code == 401
 
@@ -60,8 +57,8 @@ def test_updating_unknown_event_returns_404(client, admin_headers):
 
 
 def test_update_to_an_existing_event_code_is_rejected(client, admin_headers):
-    create(client, admin_headers, event_code="TAKEN")
-    event = create(client, admin_headers, event_code="MINE")
+    create_event(client, admin_headers, event_code="TAKEN")
+    event = create_event(client, admin_headers, event_code="MINE")
 
     response = client.put(
         f"/api/events/{event['id']}", json={"event_code": " taken "}, headers=admin_headers
@@ -74,7 +71,7 @@ def test_update_to_an_existing_event_code_is_rejected(client, admin_headers):
 
 
 def test_event_may_keep_its_own_code_on_update(client, admin_headers):
-    event = create(client, admin_headers)
+    event = create_event(client, admin_headers)
 
     response = client.put(
         f"/api/events/{event['id']}",
@@ -86,7 +83,7 @@ def test_event_may_keep_its_own_code_on_update(client, admin_headers):
 
 
 def test_update_cannot_move_event_into_the_past(client, admin_headers):
-    event = create(client, admin_headers)
+    event = create_event(client, admin_headers)
 
     response = client.put(
         f"/api/events/{event['id']}",
@@ -98,7 +95,7 @@ def test_update_cannot_move_event_into_the_past(client, admin_headers):
 
 
 def test_seats_cannot_be_changed_through_update(client, admin_headers):
-    event = create(client, admin_headers)
+    event = create_event(client, admin_headers)
 
     response = client.put(
         f"/api/events/{event['id']}", json={"seats_available": 5000}, headers=admin_headers
@@ -108,7 +105,7 @@ def test_seats_cannot_be_changed_through_update(client, admin_headers):
 
 
 def test_update_validates_fields(client, admin_headers):
-    event = create(client, admin_headers)
+    event = create_event(client, admin_headers)
 
     response = client.put(
         f"/api/events/{event['id']}", json={"ticket_price": -10}, headers=admin_headers
@@ -118,7 +115,7 @@ def test_update_validates_fields(client, admin_headers):
 
 
 def test_update_rejects_explicit_nulls(client, admin_headers):
-    event = create(client, admin_headers)
+    event = create_event(client, admin_headers)
 
     response = client.put(f"/api/events/{event['id']}", json={"name": None}, headers=admin_headers)
 
