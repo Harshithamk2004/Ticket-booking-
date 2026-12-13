@@ -1,0 +1,322 @@
+From 2b92eb2061929fc730fed9b5f36a99b66cc708ea Mon Sep 17 00:00:00 2001
+From: Yash <yash@example.com>
+Date: Sun, 13 Dec 2026 16:17:02 +0530
+Subject: [PATCH 02/11] feat(events): add Event model, injectable clock and
+ admin-only POST /api/events (green)
+
+Co-authored-by: Claude <noreply@anthropic.com>
+---
+ backend/app/clock.py                  | 23 ++++++++++++
+ backend/app/deps.py                   | 11 +++++-
+ backend/app/main.py                   | 11 ++++--
+ backend/app/models.py                 | 54 ++++++++++++++++++++++++---
+ backend/app/routers/events.py         | 26 +++++++++++++
+ backend/app/schemas.py                | 47 ++++++++++++++++++++++-
+ backend/app/services/event_service.py | 19 ++++++++++
+ 7 files changed, 178 insertions(+), 13 deletions(-)
+ create mode 100644 backend/app/clock.py
+ create mode 100644 backend/app/routers/events.py
+ create mode 100644 backend/app/services/event_service.py
+
+diff --git a/backend/app/clock.py b/backend/app/clock.py
+new file mode 100644
+index 0000000..245249a
+--- /dev/null
++++ b/backend/app/clock.py
+@@ -0,0 +1,23 @@
++"""Time source abstraction.
++
++Business rules depend on "now" (upcoming events, booking cut-off, cancellation
++deadline). Injecting the clock keeps those rules testable without sleeping
++or patching ``datetime``.
++"""
++from datetime import datetime, timezone
++from typing import Protocol
++
++from fastapi import Request
++
++
++class Clock(Protocol):
++    def now(self) -> datetime: ...
++
++
++class SystemClock:
++    def now(self) -> datetime:
++        return datetime.now(timezone.utc)
++
++
++def get_clock(request: Request) -> Clock:
++    return request.app.state.clock
+diff --git a/backend/app/deps.py b/backend/app/deps.py
+index 9540d6c..e8ef3a9 100644
+--- a/backend/app/deps.py
++++ b/backend/app/deps.py
+@@ -4,8 +4,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+ from sqlalchemy.orm import Session
+ 
+ from app.database import get_db
+-from app.errors import AuthenticationError
+-from app.models import User
++from app.errors import AuthenticationError, PermissionDeniedError
++from app.models import Role, User
+ from app.security import InvalidTokenError, decode_access_token
+ 
+ _bearer = HTTPBearer(auto_error=False)
+@@ -28,3 +28,10 @@ def get_current_user(
+     if user is None:
+         raise AuthenticationError("Invalid or expired token")
+     return user
++
++
++def require_admin(user: User = Depends(get_current_user)) -> User:
++    """Allow the request only for admin users (401 if anonymous, 403 if not admin)."""
++    if user.role != Role.ADMIN:
++        raise PermissionDeniedError("Admin privileges required")
++    return user
+diff --git a/backend/app/main.py b/backend/app/main.py
+index d023e41..bad82a5 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -5,17 +5,18 @@ from contextlib import asynccontextmanager
+ from fastapi import FastAPI
+ from fastapi.middleware.cors import CORSMiddleware
+ 
++from app.clock import Clock, SystemClock
+ from app.config import get_settings
+ from app.database import Base, build_engine, build_session_factory
+ from app.errors import register_error_handlers
+-from app.routers import auth
++from app.routers import auth, events
+ 
+ 
+-def create_app(database_url: str | None = None) -> FastAPI:
++def create_app(database_url: str | None = None, clock: Clock | None = None) -> FastAPI:
+     """Build a fully wired FastAPI app.
+ 
+-    ``database_url`` overrides the configured database; tests use it to give
+-    each app instance an isolated database.
++    ``database_url`` overrides the configured database and ``clock`` the time
++    source; tests use both to get isolated, deterministic app instances.
+     """
+     settings = get_settings()
+     engine = build_engine(database_url or settings.database_url)
+@@ -28,6 +29,7 @@ def create_app(database_url: str | None = None) -> FastAPI:
+ 
+     app = FastAPI(title="Ticketbooth API", version="0.1.0", lifespan=lifespan)
+     app.state.session_factory = build_session_factory(engine)
++    app.state.clock = clock or SystemClock()
+ 
+     app.add_middleware(
+         CORSMiddleware,
+@@ -38,6 +40,7 @@ def create_app(database_url: str | None = None) -> FastAPI:
+     )
+     register_error_handlers(app)
+     app.include_router(auth.router)
++    app.include_router(events.router)
+ 
+     @app.get("/api/health", tags=["health"])
+     def health() -> dict[str, str]:
+diff --git a/backend/app/models.py b/backend/app/models.py
+index 0d9f40f..7cdc0e5 100644
+--- a/backend/app/models.py
++++ b/backend/app/models.py
+@@ -1,8 +1,9 @@
+ """ORM models."""
+ import enum
+ from datetime import datetime, timezone
++from decimal import Decimal
+ 
+-from sqlalchemy import DateTime, Enum, String
++from sqlalchemy import DateTime, Enum, Numeric, String, TypeDecorator
+ from sqlalchemy.orm import Mapped, mapped_column
+ 
+ from app.database import Base
+@@ -12,11 +13,43 @@ def utcnow() -> datetime:
+     return datetime.now(timezone.utc)
+ 
+ 
++class UTCDateTime(TypeDecorator):
++    """Store datetimes as naive UTC and always return timezone-aware UTC.
++
++    SQLite has no timezone support, so without this, values written as
++    aware datetimes come back naive and comparisons with "now" break.
++    """
++
++    impl = DateTime
++    cache_ok = True
++
++    def process_bind_param(self, value: datetime | None, dialect):
++        if value is None:
++            return None
++        if value.tzinfo is None:
++            value = value.replace(tzinfo=timezone.utc)
++        return value.astimezone(timezone.utc).replace(tzinfo=None)
++
++    def process_result_value(self, value: datetime | None, dialect):
++        return value.replace(tzinfo=timezone.utc) if value is not None else None
++
++
++def _enum_values(enum_cls):
++    return [member.value for member in enum_cls]
++
++
+ class Role(str, enum.Enum):
+     USER = "user"
+     ADMIN = "admin"
+ 
+ 
++class Category(str, enum.Enum):
++    CONCERT = "concert"
++    CONFERENCE = "conference"
++    SPORTS = "sports"
++    THEATRE = "theatre"
++
++
+ class User(Base):
+     __tablename__ = "users"
+ 
+@@ -24,7 +57,18 @@ class User(Base):
+     name: Mapped[str] = mapped_column(String(100))
+     email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+     password_hash: Mapped[str] = mapped_column(String(255))
+-    role: Mapped[Role] = mapped_column(
+-        Enum(Role, values_callable=lambda e: [m.value for m in e]), default=Role.USER
+-    )
+-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
++    role: Mapped[Role] = mapped_column(Enum(Role, values_callable=_enum_values), default=Role.USER)
++    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
++
++
++class Event(Base):
++    __tablename__ = "events"
++
++    id: Mapped[int] = mapped_column(primary_key=True)
++    event_code: Mapped[str] = mapped_column(String(50), unique=True, index=True)
++    name: Mapped[str] = mapped_column(String(200), index=True)
++    venue: Mapped[str] = mapped_column(String(200))
++    category: Mapped[Category] = mapped_column(Enum(Category, values_callable=_enum_values))
++    starts_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True)
++    ticket_price: Mapped[Decimal] = mapped_column(Numeric(10, 2))
++    seats_available: Mapped[int]
+diff --git a/backend/app/routers/events.py b/backend/app/routers/events.py
+new file mode 100644
+index 0000000..ee445c3
+--- /dev/null
++++ b/backend/app/routers/events.py
+@@ -0,0 +1,26 @@
++"""Event endpoints. All require authentication; writes require admin."""
++from fastapi import APIRouter, Depends, status
++from sqlalchemy.orm import Session
++
++from app.clock import Clock, get_clock
++from app.database import get_db
++from app.deps import require_admin
++from app.models import Event
++from app.schemas import EventCreate, EventOut
++from app.services.event_service import EventService
++
++router = APIRouter(prefix="/api/events", tags=["events"])
++
++
++def get_event_service(db: Session = Depends(get_db), clock: Clock = Depends(get_clock)) -> EventService:
++    return EventService(db, clock)
++
++
++@router.post(
++    "",
++    response_model=EventOut,
++    status_code=status.HTTP_201_CREATED,
++    dependencies=[Depends(require_admin)],
++)
++def create_event(payload: EventCreate, service: EventService = Depends(get_event_service)) -> Event:
++    return service.create(payload)
+diff --git a/backend/app/schemas.py b/backend/app/schemas.py
+index 1024222..819efb8 100644
+--- a/backend/app/schemas.py
++++ b/backend/app/schemas.py
+@@ -1,8 +1,24 @@
+ """Request / response schemas (the API contract)."""
+-from pydantic import BaseModel, ConfigDict, EmailStr, Field
++from datetime import datetime, timezone
++from decimal import Decimal
++from typing import Annotated
+ 
+-from app.models import Role
++from pydantic import BaseModel, ConfigDict, EmailStr, Field, PlainSerializer, field_validator
+ 
++from app.models import Category, Role
++
++# Money is handled as Decimal internally and serialised as a JSON number.
++Money = Annotated[Decimal, PlainSerializer(float, return_type=float)]
++
++
++def _as_utc(value: datetime) -> datetime:
++    """Treat naive datetimes as UTC; convert aware ones to UTC."""
++    if value.tzinfo is None:
++        return value.replace(tzinfo=timezone.utc)
++    return value.astimezone(timezone.utc)
++
++
++# --- auth ---------------------------------------------------------------
+ 
+ class RegisterRequest(BaseModel):
+     name: str = Field(min_length=1, max_length=100)
+@@ -28,3 +44,30 @@ class TokenResponse(BaseModel):
+     access_token: str
+     token_type: str = "bearer"
+     user: UserOut
++
++
++# --- events -------------------------------------------------------------
++
++class EventCreate(BaseModel):
++    event_code: str = Field(min_length=1, max_length=50)
++    name: str = Field(min_length=1, max_length=200)
++    venue: str = Field(min_length=1, max_length=200)
++    category: Category
++    starts_at: datetime
++    ticket_price: Decimal = Field(ge=0, max_digits=10, decimal_places=2)
++    seats_available: int = Field(ge=0)
++
++    _normalise_starts_at = field_validator("starts_at")(_as_utc)
++
++
++class EventOut(BaseModel):
++    model_config = ConfigDict(from_attributes=True)
++
++    id: int
++    event_code: str
++    name: str
++    venue: str
++    category: Category
++    starts_at: datetime
++    ticket_price: Money
++    seats_available: int
+diff --git a/backend/app/services/event_service.py b/backend/app/services/event_service.py
+new file mode 100644
+index 0000000..307b6b0
+--- /dev/null
++++ b/backend/app/services/event_service.py
+@@ -0,0 +1,19 @@
++"""Event management use cases."""
++from sqlalchemy.orm import Session
++
++from app.clock import Clock
++from app.models import Event
++from app.schemas import EventCreate
++
++
++class EventService:
++    def __init__(self, db: Session, clock: Clock):
++        self.db = db
++        self.clock = clock
++
++    def create(self, data: EventCreate) -> Event:
++        event = Event(**data.model_dump())
++        self.db.add(event)
++        self.db.commit()
++        self.db.refresh(event)
++        return event
+-- 
+2.43.0
+

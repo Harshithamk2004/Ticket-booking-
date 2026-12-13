@@ -1,0 +1,66 @@
+From 5ba0649e38b321f243cbd7c1d3ae571acf0ecf4d Mon Sep 17 00:00:00 2001
+From: Yash <yash@example.com>
+Date: Sun, 13 Dec 2026 16:18:33 +0530
+Subject: [PATCH 06/11] feat(events): list upcoming events soonest-first and
+ fetch event by id (green)
+
+Co-authored-by: Claude <noreply@anthropic.com>
+---
+ backend/app/routers/events.py         |  7 ++++++-
+ backend/app/services/event_service.py | 18 +++++++++++++++---
+ 2 files changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/backend/app/routers/events.py b/backend/app/routers/events.py
+index 86f585d..61ccc29 100644
+--- a/backend/app/routers/events.py
++++ b/backend/app/routers/events.py
+@@ -28,4 +28,9 @@ def create_event(payload: EventCreate, service: EventService = Depends(get_event
+ 
+ @router.get("", response_model=list[EventOut], dependencies=[Depends(get_current_user)])
+ def list_events(service: EventService = Depends(get_event_service)) -> list[Event]:
+-    return service.list_all()
++    return service.list_upcoming()
++
++
++@router.get("/{event_id}", response_model=EventOut, dependencies=[Depends(get_current_user)])
++def get_event(event_id: int, service: EventService = Depends(get_event_service)) -> Event:
++    return service.get(event_id)
+diff --git a/backend/app/services/event_service.py b/backend/app/services/event_service.py
+index 638ffa6..86c231c 100644
+--- a/backend/app/services/event_service.py
++++ b/backend/app/services/event_service.py
+@@ -4,7 +4,7 @@ from sqlalchemy.exc import IntegrityError
+ from sqlalchemy.orm import Session
+ 
+ from app.clock import Clock
+-from app.errors import ConflictError, DomainError
++from app.errors import ConflictError, DomainError, NotFoundError
+ from app.models import Event
+ from app.schemas import EventCreate
+ 
+@@ -24,8 +24,20 @@ class EventService:
+         self.db.refresh(event)
+         return event
+ 
+-    def list_all(self) -> list[Event]:
+-        return list(self.db.scalars(select(Event)))
++    def list_upcoming(self) -> list[Event]:
++        """Events that have not started yet, soonest first."""
++        query = (
++            select(Event)
++            .where(Event.starts_at > self.clock.now())
++            .order_by(Event.starts_at, Event.id)
++        )
++        return list(self.db.scalars(query))
++
++    def get(self, event_id: int) -> Event:
++        event = self.db.get(Event, event_id)
++        if event is None:
++            raise NotFoundError("Event not found")
++        return event
+ 
+     # --- rules -------------------------------------------------------------
+ 
+-- 
+2.43.0
+

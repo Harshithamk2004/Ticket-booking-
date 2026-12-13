@@ -1,0 +1,425 @@
+From fd2d080bf6e19ee24abf4bdcf4e04ff13a432bb1 Mon Sep 17 00:00:00 2001
+From: Yash <yash@example.com>
+Date: Sun, 13 Dec 2026 16:21:29 +0530
+Subject: [PATCH 11/11] refactor: share event field types between create/update
+ schemas, shared test helpers, fast hashing in tests
+
+Co-authored-by: Claude <noreply@anthropic.com>
+---
+ backend/app/config.py               |  2 +
+ backend/app/schemas.py              | 73 ++++++++++++++---------------
+ backend/app/security.py             |  4 +-
+ backend/tests/conftest.py           | 19 ++++++--
+ backend/tests/test_events_create.py |  5 +-
+ backend/tests/test_events_delete.py | 11 ++---
+ backend/tests/test_events_read.py   | 21 ++++-----
+ backend/tests/test_events_update.py | 27 +++++------
+ 8 files changed, 81 insertions(+), 81 deletions(-)
+
+diff --git a/backend/app/config.py b/backend/app/config.py
+index 365646f..7f05a75 100644
+--- a/backend/app/config.py
++++ b/backend/app/config.py
+@@ -12,6 +12,8 @@ class Settings(BaseSettings):
+     jwt_secret: str = "dev-only-secret-change-me-in-production-0000"
+     jwt_algorithm: str = "HS256"
+     access_token_expire_minutes: int = 60
++    # Cost factor for password hashing. Tests lower it to stay fast.
++    bcrypt_rounds: int = 12
+     cors_origins: list[str] = ["http://localhost:5173"]
+ 
+ 
+diff --git a/backend/app/schemas.py b/backend/app/schemas.py
+index 7c2b4f9..0ac816c 100644
+--- a/backend/app/schemas.py
++++ b/backend/app/schemas.py
+@@ -3,14 +3,10 @@ from datetime import datetime, timezone
+ from decimal import Decimal
+ from typing import Annotated
+ 
+-from pydantic import BaseModel, ConfigDict, EmailStr, Field, PlainSerializer, field_validator
++from pydantic import AfterValidator, BaseModel, ConfigDict, EmailStr, Field, PlainSerializer
+ 
+ from app.models import Category, Role
+ 
+-# Money is handled as Decimal internally and serialised as a JSON number.
+-Money = Annotated[Decimal, PlainSerializer(float, return_type=float)]
+-
+-
+ def _as_utc(value: datetime) -> datetime:
+     """Treat naive datetimes as UTC; convert aware ones to UTC."""
+     if value.tzinfo is None:
+@@ -18,6 +14,18 @@ def _as_utc(value: datetime) -> datetime:
+     return value.astimezone(timezone.utc)
+ 
+ 
++# Reusable field types ------------------------------------------------------
++
++# Money is handled as Decimal internally and serialised as a JSON number.
++Money = Annotated[Decimal, PlainSerializer(float, return_type=float)]
++Price = Annotated[Decimal, Field(ge=0, max_digits=10, decimal_places=2)]
++# Event codes are compared case-insensitively, so they are stored upper-cased.
++EventCode = Annotated[str, Field(min_length=1, max_length=50), AfterValidator(str.upper)]
++EventName = Annotated[str, Field(min_length=1, max_length=200)]
++Venue = Annotated[str, Field(min_length=1, max_length=200)]
++UtcDateTime = Annotated[datetime, AfterValidator(_as_utc)]
++
++
+ # --- auth ---------------------------------------------------------------
+ 
+ class RegisterRequest(BaseModel):
+@@ -51,20 +59,31 @@ class TokenResponse(BaseModel):
+ class EventCreate(BaseModel):
+     model_config = ConfigDict(str_strip_whitespace=True)
+ 
+-    event_code: str = Field(min_length=1, max_length=50)
+-    name: str = Field(min_length=1, max_length=200)
+-    venue: str = Field(min_length=1, max_length=200)
++    event_code: EventCode
++    name: EventName
++    venue: Venue
+     category: Category
+-    starts_at: datetime
+-    ticket_price: Decimal = Field(ge=0, max_digits=10, decimal_places=2)
++    starts_at: UtcDateTime
++    ticket_price: Price
+     seats_available: int = Field(ge=0)
+ 
+-    _normalise_starts_at = field_validator("starts_at")(_as_utc)
+ 
+-    @field_validator("event_code")
+-    @classmethod
+-    def _upper_code(cls, value: str) -> str:
+-        return value.upper()
++class EventUpdate(BaseModel):
++    """Partial update: only fields present in the request are changed.
++
++    Fields default to None but an explicit ``null`` fails validation, so a
++    field is either omitted or given a valid value. Seats are deliberately
++    absent: they change only through bookings and the add-seats endpoint.
++    """
++
++    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
++
++    event_code: EventCode = None
++    name: EventName = None
++    venue: Venue = None
++    category: Category = None
++    starts_at: UtcDateTime = None
++    ticket_price: Price = None
+ 
+ 
+ class EventOut(BaseModel):
+@@ -78,27 +97,3 @@ class EventOut(BaseModel):
+     starts_at: datetime
+     ticket_price: Money
+     seats_available: int
+-
+-
+-class EventUpdate(BaseModel):
+-    """Partial update: only fields present in the request are changed.
+-
+-    Fields default to None but an explicit ``null`` fails validation, so a
+-    field is either omitted or given a valid value.
+-    """
+-
+-    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+-
+-    event_code: str = Field(default=None, min_length=1, max_length=50)
+-    name: str = Field(default=None, min_length=1, max_length=200)
+-    venue: str = Field(default=None, min_length=1, max_length=200)
+-    category: Category = None
+-    starts_at: datetime = None
+-    ticket_price: Decimal = Field(default=None, ge=0, max_digits=10, decimal_places=2)
+-
+-    _normalise_starts_at = field_validator("starts_at")(_as_utc)
+-
+-    @field_validator("event_code")
+-    @classmethod
+-    def _upper_code(cls, value: str) -> str:
+-        return value.upper()
+diff --git a/backend/app/security.py b/backend/app/security.py
+index 9762185..5269341 100644
+--- a/backend/app/security.py
++++ b/backend/app/security.py
+@@ -6,7 +6,9 @@ from passlib.context import CryptContext
+ 
+ from app.config import get_settings
+ 
+-_pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
++_pwd_context = CryptContext(
++    schemes=["bcrypt"], deprecated="auto", bcrypt__rounds=get_settings().bcrypt_rounds
++)
+ 
+ 
+ class InvalidTokenError(Exception):
+diff --git a/backend/tests/conftest.py b/backend/tests/conftest.py
+index d77d9a6..5ddc2b0 100644
+--- a/backend/tests/conftest.py
++++ b/backend/tests/conftest.py
+@@ -5,13 +5,17 @@ are isolated from each other and from the developer's local database.
+ Time is controlled through a ``FrozenClock`` so date-based rules (upcoming
+ events, past events, cancellation deadlines) are deterministic.
+ """
++import os
+ from datetime import datetime, timedelta, timezone
+ 
+-import pytest
+-from fastapi.testclient import TestClient
++# Cheap password hashing in tests; must be set before the app is imported.
++os.environ.setdefault("BCRYPT_ROUNDS", "4")
+ 
+-from app.main import create_app
+-from app.models import Role, User
++import pytest  # noqa: E402
++from fastapi.testclient import TestClient  # noqa: E402
++
++from app.main import create_app  # noqa: E402
++from app.models import Role, User  # noqa: E402
+ 
+ NOW = datetime(2027, 1, 1, 10, 0, tzinfo=timezone.utc)
+ 
+@@ -93,3 +97,10 @@ def event_payload(**overrides) -> dict:
+     }
+     payload.update(overrides)
+     return payload
++
++
++def create_event(client, headers, **overrides) -> dict:
++    """Create an event through the API and return its JSON body."""
++    response = client.post("/api/events", json=event_payload(**overrides), headers=headers)
++    assert response.status_code == 201, response.text
++    return response.json()
+diff --git a/backend/tests/test_events_create.py b/backend/tests/test_events_create.py
+index deeb581..3853840 100644
+--- a/backend/tests/test_events_create.py
++++ b/backend/tests/test_events_create.py
+@@ -1,4 +1,6 @@
+ """POST /api/events (admin only)."""
++import pytest
++
+ from tests.conftest import event_payload
+ 
+ 
+@@ -72,9 +74,6 @@ def test_rejected_duplicate_does_not_create_an_event(client, admin_headers):
+ 
+ # --- field validation -----------------------------------------------------
+ 
+-import pytest  # noqa: E402
+-
+-
+ @pytest.mark.parametrize(
+     "overrides",
+     [
+diff --git a/backend/tests/test_events_delete.py b/backend/tests/test_events_delete.py
+index 88370f6..d238dbc 100644
+--- a/backend/tests/test_events_delete.py
++++ b/backend/tests/test_events_delete.py
+@@ -1,13 +1,10 @@
+ """DELETE /api/events/{id} (admin only)."""
+-from tests.conftest import event_payload
++from tests.conftest import create_event, event_payload
+ 
+ 
+-def create(client, headers, **overrides):
+-    return client.post("/api/events", json=event_payload(**overrides), headers=headers).json()
+-
+ 
+ def test_admin_can_delete_event(client, admin_headers):
+-    event = create(client, admin_headers)
++    event = create_event(client, admin_headers)
+ 
+     response = client.delete(f"/api/events/{event['id']}", headers=admin_headers)
+ 
+@@ -16,7 +13,7 @@ def test_admin_can_delete_event(client, admin_headers):
+ 
+ 
+ def test_regular_user_cannot_delete_event(client, admin_headers, user_headers):
+-    event = create(client, admin_headers)
++    event = create_event(client, admin_headers)
+ 
+     response = client.delete(f"/api/events/{event['id']}", headers=user_headers)
+ 
+@@ -29,7 +26,7 @@ def test_deleting_unknown_event_returns_404(client, admin_headers):
+ 
+ 
+ def test_event_code_can_be_reused_after_delete(client, admin_headers):
+-    event = create(client, admin_headers)
++    event = create_event(client, admin_headers)
+     client.delete(f"/api/events/{event['id']}", headers=admin_headers)
+ 
+     response = client.post("/api/events", json=event_payload(), headers=admin_headers)
+diff --git a/backend/tests/test_events_read.py b/backend/tests/test_events_read.py
+index dbbca2b..08381da 100644
+--- a/backend/tests/test_events_read.py
++++ b/backend/tests/test_events_read.py
+@@ -1,17 +1,14 @@
+ """GET /api/events and GET /api/events/{id}."""
+-from tests.conftest import NOW, event_payload
++from tests.conftest import create_event
+ 
+ 
+-def create(client, headers, **overrides):
+-    return client.post("/api/events", json=event_payload(**overrides), headers=headers).json()
+-
+ 
+ def test_listing_events_requires_authentication(client):
+     assert client.get("/api/events").status_code == 401
+ 
+ 
+ def test_regular_user_can_list_events(client, admin_headers, user_headers):
+-    create(client, admin_headers)
++    create_event(client, admin_headers)
+ 
+     response = client.get("/api/events", headers=user_headers)
+ 
+@@ -24,9 +21,9 @@ def test_list_is_empty_when_there_are_no_events(client, user_headers):
+ 
+ 
+ def test_list_is_sorted_by_start_time_soonest_first(client, admin_headers, user_headers):
+-    create(client, admin_headers, event_code="LATER", starts_at="2027-03-01T10:00:00Z")
+-    create(client, admin_headers, event_code="SOONER", starts_at="2027-01-05T10:00:00Z")
+-    create(client, admin_headers, event_code="MIDDLE", starts_at="2027-02-01T10:00:00Z")
++    create_event(client, admin_headers, event_code="LATER", starts_at="2027-03-01T10:00:00Z")
++    create_event(client, admin_headers, event_code="SOONER", starts_at="2027-01-05T10:00:00Z")
++    create_event(client, admin_headers, event_code="MIDDLE", starts_at="2027-02-01T10:00:00Z")
+ 
+     codes = [e["event_code"] for e in client.get("/api/events", headers=user_headers).json()]
+ 
+@@ -34,8 +31,8 @@ def test_list_is_sorted_by_start_time_soonest_first(client, admin_headers, user_
+ 
+ 
+ def test_list_only_shows_upcoming_events(client, clock, admin_headers, user_headers):
+-    create(client, admin_headers, event_code="TOMORROW", starts_at="2027-01-02T10:00:00Z")
+-    create(client, admin_headers, event_code="NEXT-WEEK", starts_at="2027-01-08T10:00:00Z")
++    create_event(client, admin_headers, event_code="TOMORROW", starts_at="2027-01-02T10:00:00Z")
++    create_event(client, admin_headers, event_code="NEXT-WEEK", starts_at="2027-01-08T10:00:00Z")
+ 
+     clock.advance(days=3)  # TOMORROW has now happened
+ 
+@@ -45,7 +42,7 @@ def test_list_only_shows_upcoming_events(client, clock, admin_headers, user_head
+ 
+ 
+ def test_event_starting_right_now_is_no_longer_upcoming(client, clock, admin_headers, user_headers):
+-    create(client, admin_headers, starts_at="2027-01-01T12:00:00Z")
++    create_event(client, admin_headers, starts_at="2027-01-01T12:00:00Z")
+ 
+     clock.advance(hours=2)  # exactly the start time
+ 
+@@ -53,7 +50,7 @@ def test_event_starting_right_now_is_no_longer_upcoming(client, clock, admin_hea
+ 
+ 
+ def test_get_event_by_id(client, admin_headers, user_headers):
+-    event = create(client, admin_headers)
++    event = create_event(client, admin_headers)
+ 
+     response = client.get(f"/api/events/{event['id']}", headers=user_headers)
+ 
+diff --git a/backend/tests/test_events_update.py b/backend/tests/test_events_update.py
+index f33f73a..5ed5e01 100644
+--- a/backend/tests/test_events_update.py
++++ b/backend/tests/test_events_update.py
+@@ -3,15 +3,12 @@
+ Updates are partial: only the fields sent are changed. Seat counts are not
+ editable here; they change through bookings and POST /add-seats.
+ """
+-from tests.conftest import event_payload
++from tests.conftest import create_event
+ 
+ 
+-def create(client, headers, **overrides):
+-    return client.post("/api/events", json=event_payload(**overrides), headers=headers).json()
+-
+ 
+ def test_admin_can_update_event_details(client, admin_headers):
+-    event = create(client, admin_headers)
++    event = create_event(client, admin_headers)
+ 
+     response = client.put(
+         f"/api/events/{event['id']}",
+@@ -31,7 +28,7 @@ def test_admin_can_update_event_details(client, admin_headers):
+ 
+ 
+ def test_update_is_persisted(client, admin_headers):
+-    event = create(client, admin_headers)
++    event = create_event(client, admin_headers)
+     client.put(f"/api/events/{event['id']}", json={"category": "theatre"}, headers=admin_headers)
+ 
+     fetched = client.get(f"/api/events/{event['id']}", headers=admin_headers).json()
+@@ -40,7 +37,7 @@ def test_update_is_persisted(client, admin_headers):
+ 
+ 
+ def test_regular_user_cannot_update_event(client, admin_headers, user_headers):
+-    event = create(client, admin_headers)
++    event = create_event(client, admin_headers)
+ 
+     response = client.put(f"/api/events/{event['id']}", json={"name": "X"}, headers=user_headers)
+ 
+@@ -48,7 +45,7 @@ def test_regular_user_cannot_update_event(client, admin_headers, user_headers):
+ 
+ 
+ def test_update_requires_authentication(client, admin_headers):
+-    event = create(client, admin_headers)
++    event = create_event(client, admin_headers)
+ 
+     assert client.put(f"/api/events/{event['id']}", json={"name": "X"}).status_code == 401
+ 
+@@ -60,8 +57,8 @@ def test_updating_unknown_event_returns_404(client, admin_headers):
+ 
+ 
+ def test_update_to_an_existing_event_code_is_rejected(client, admin_headers):
+-    create(client, admin_headers, event_code="TAKEN")
+-    event = create(client, admin_headers, event_code="MINE")
++    create_event(client, admin_headers, event_code="TAKEN")
++    event = create_event(client, admin_headers, event_code="MINE")
+ 
+     response = client.put(
+         f"/api/events/{event['id']}", json={"event_code": " taken "}, headers=admin_headers
+@@ -74,7 +71,7 @@ def test_update_to_an_existing_event_code_is_rejected(client, admin_headers):
+ 
+ 
+ def test_event_may_keep_its_own_code_on_update(client, admin_headers):
+-    event = create(client, admin_headers)
++    event = create_event(client, admin_headers)
+ 
+     response = client.put(
+         f"/api/events/{event['id']}",
+@@ -86,7 +83,7 @@ def test_event_may_keep_its_own_code_on_update(client, admin_headers):
+ 
+ 
+ def test_update_cannot_move_event_into_the_past(client, admin_headers):
+-    event = create(client, admin_headers)
++    event = create_event(client, admin_headers)
+ 
+     response = client.put(
+         f"/api/events/{event['id']}",
+@@ -98,7 +95,7 @@ def test_update_cannot_move_event_into_the_past(client, admin_headers):
+ 
+ 
+ def test_seats_cannot_be_changed_through_update(client, admin_headers):
+-    event = create(client, admin_headers)
++    event = create_event(client, admin_headers)
+ 
+     response = client.put(
+         f"/api/events/{event['id']}", json={"seats_available": 5000}, headers=admin_headers
+@@ -108,7 +105,7 @@ def test_seats_cannot_be_changed_through_update(client, admin_headers):
+ 
+ 
+ def test_update_validates_fields(client, admin_headers):
+-    event = create(client, admin_headers)
++    event = create_event(client, admin_headers)
+ 
+     response = client.put(
+         f"/api/events/{event['id']}", json={"ticket_price": -10}, headers=admin_headers
+@@ -118,7 +115,7 @@ def test_update_validates_fields(client, admin_headers):
+ 
+ 
+ def test_update_rejects_explicit_nulls(client, admin_headers):
+-    event = create(client, admin_headers)
++    event = create_event(client, admin_headers)
+ 
+     response = client.put(f"/api/events/{event['id']}", json={"name": None}, headers=admin_headers)
+ 
+-- 
+2.43.0
+

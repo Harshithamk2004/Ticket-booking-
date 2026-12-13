@@ -1,0 +1,119 @@
+From 55fde9c1e53d3da1296f4439c6cc715ac1e996b7 Mon Sep 17 00:00:00 2001
+From: Yash <yash@example.com>
+Date: Sun, 13 Dec 2026 16:19:39 +0530
+Subject: [PATCH 08/11] feat(events): admin partial update and delete with code
+ uniqueness and date checks (green)
+
+Co-authored-by: Claude <noreply@anthropic.com>
+---
+ backend/app/routers/events.py         | 16 +++++++++++++++-
+ backend/app/schemas.py                | 24 ++++++++++++++++++++++++
+ backend/app/services/event_service.py | 22 +++++++++++++++++++++-
+ 3 files changed, 60 insertions(+), 2 deletions(-)
+
+diff --git a/backend/app/routers/events.py b/backend/app/routers/events.py
+index 61ccc29..0d257a2 100644
+--- a/backend/app/routers/events.py
++++ b/backend/app/routers/events.py
+@@ -6,7 +6,7 @@ from app.clock import Clock, get_clock
+ from app.database import get_db
+ from app.deps import get_current_user, require_admin
+ from app.models import Event
+-from app.schemas import EventCreate, EventOut
++from app.schemas import EventCreate, EventOut, EventUpdate
+ from app.services.event_service import EventService
+ 
+ router = APIRouter(prefix="/api/events", tags=["events"])
+@@ -34,3 +34,17 @@ def list_events(service: EventService = Depends(get_event_service)) -> list[Even
+ @router.get("/{event_id}", response_model=EventOut, dependencies=[Depends(get_current_user)])
+ def get_event(event_id: int, service: EventService = Depends(get_event_service)) -> Event:
+     return service.get(event_id)
++
++
++@router.put("/{event_id}", response_model=EventOut, dependencies=[Depends(require_admin)])
++def update_event(
++    event_id: int, payload: EventUpdate, service: EventService = Depends(get_event_service)
++) -> Event:
++    return service.update(event_id, payload)
++
++
++@router.delete(
++    "/{event_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_admin)]
++)
++def delete_event(event_id: int, service: EventService = Depends(get_event_service)) -> None:
++    service.delete(event_id)
+diff --git a/backend/app/schemas.py b/backend/app/schemas.py
+index 8c0fb2a..7c2b4f9 100644
+--- a/backend/app/schemas.py
++++ b/backend/app/schemas.py
+@@ -78,3 +78,27 @@ class EventOut(BaseModel):
+     starts_at: datetime
+     ticket_price: Money
+     seats_available: int
++
++
++class EventUpdate(BaseModel):
++    """Partial update: only fields present in the request are changed.
++
++    Fields default to None but an explicit ``null`` fails validation, so a
++    field is either omitted or given a valid value.
++    """
++
++    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
++
++    event_code: str = Field(default=None, min_length=1, max_length=50)
++    name: str = Field(default=None, min_length=1, max_length=200)
++    venue: str = Field(default=None, min_length=1, max_length=200)
++    category: Category = None
++    starts_at: datetime = None
++    ticket_price: Decimal = Field(default=None, ge=0, max_digits=10, decimal_places=2)
++
++    _normalise_starts_at = field_validator("starts_at")(_as_utc)
++
++    @field_validator("event_code")
++    @classmethod
++    def _upper_code(cls, value: str) -> str:
++        return value.upper()
+diff --git a/backend/app/services/event_service.py b/backend/app/services/event_service.py
+index 86c231c..3b95b63 100644
+--- a/backend/app/services/event_service.py
++++ b/backend/app/services/event_service.py
+@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
+ from app.clock import Clock
+ from app.errors import ConflictError, DomainError, NotFoundError
+ from app.models import Event
+-from app.schemas import EventCreate
++from app.schemas import EventCreate, EventUpdate
+ 
+ 
+ class EventService:
+@@ -39,6 +39,26 @@ class EventService:
+             raise NotFoundError("Event not found")
+         return event
+ 
++    def update(self, event_id: int, data: EventUpdate) -> Event:
++        event = self.get(event_id)
++        changes = data.model_dump(exclude_unset=True)
++
++        if "starts_at" in changes:
++            self._ensure_in_future(changes["starts_at"])
++        if "event_code" in changes and changes["event_code"] != event.event_code:
++            self._ensure_code_is_free(changes["event_code"])
++
++        for field, value in changes.items():
++            setattr(event, field, value)
++        self._commit_or_conflict(event.event_code)
++        self.db.refresh(event)
++        return event
++
++    def delete(self, event_id: int) -> None:
++        event = self.get(event_id)
++        self.db.delete(event)
++        self.db.commit()
++
+     # --- rules -------------------------------------------------------------
+ 
+     def _ensure_in_future(self, starts_at) -> None:
+-- 
+2.43.0
+

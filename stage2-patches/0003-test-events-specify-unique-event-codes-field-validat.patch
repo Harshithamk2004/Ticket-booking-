@@ -1,0 +1,108 @@
+From 0ebb5c9d66dde1d5f9492dd697898d194bca5c27 Mon Sep 17 00:00:00 2001
+From: Yash <yash@example.com>
+Date: Sun, 13 Dec 2026 16:17:25 +0530
+Subject: [PATCH 03/11] test(events): specify unique event codes, field
+ validation and no past events (red)
+
+Co-authored-by: Claude <noreply@anthropic.com>
+---
+ backend/tests/test_events_create.py | 86 +++++++++++++++++++++++++++++
+ 1 file changed, 86 insertions(+)
+
+diff --git a/backend/tests/test_events_create.py b/backend/tests/test_events_create.py
+index 9ebeb06..deeb581 100644
+--- a/backend/tests/test_events_create.py
++++ b/backend/tests/test_events_create.py
+@@ -28,3 +28,89 @@ def test_regular_user_cannot_create_event(client, user_headers):
+ 
+     assert response.status_code == 403
+     assert response.json()["detail"] == "Admin privileges required"
++
++
++# --- unique event code ----------------------------------------------------
++
++def test_duplicate_event_code_is_rejected(client, admin_headers):
++    client.post("/api/events", json=event_payload(), headers=admin_headers)
++
++    response = client.post(
++        "/api/events", json=event_payload(name="Another Show"), headers=admin_headers
++    )
++
++    assert response.status_code == 409
++    assert response.json()["detail"] == "Event code 'ROCK-2027' already exists"
++
++
++def test_event_code_uniqueness_ignores_case_and_whitespace(client, admin_headers):
++    client.post("/api/events", json=event_payload(), headers=admin_headers)
++
++    response = client.post(
++        "/api/events", json=event_payload(event_code="  rock-2027 "), headers=admin_headers
++    )
++
++    assert response.status_code == 409
++
++
++def test_event_code_is_stored_normalised(client, admin_headers):
++    body = client.post(
++        "/api/events", json=event_payload(event_code=" jazz-01 "), headers=admin_headers
++    ).json()
++
++    assert body["event_code"] == "JAZZ-01"
++
++
++def test_rejected_duplicate_does_not_create_an_event(client, admin_headers):
++    client.post("/api/events", json=event_payload(), headers=admin_headers)
++    client.post("/api/events", json=event_payload(), headers=admin_headers)
++
++    events = client.get("/api/events", headers=admin_headers).json()
++
++    assert len(events) == 1
++
++
++# --- field validation -----------------------------------------------------
++
++import pytest  # noqa: E402
++
++
++@pytest.mark.parametrize(
++    "overrides",
++    [
++        {"category": "circus"},
++        {"ticket_price": -1},
++        {"ticket_price": 10.555},
++        {"seats_available": -5},
++        {"seats_available": 2.5},
++        {"name": ""},
++        {"venue": "   "},
++        {"event_code": ""},
++        {"starts_at": "not-a-date"},
++    ],
++)
++def test_invalid_event_fields_are_rejected(client, admin_headers, overrides):
++    response = client.post("/api/events", json=event_payload(**overrides), headers=admin_headers)
++
++    assert response.status_code == 422
++
++
++def test_event_in_the_past_cannot_be_created(client, admin_headers):
++    response = client.post(
++        "/api/events",
++        json=event_payload(starts_at="2026-12-31T10:00:00Z"),
++        headers=admin_headers,
++    )
++
++    assert response.status_code == 400
++    assert response.json()["detail"] == "Event date and time must be in the future"
++
++
++def test_starts_at_with_offset_is_stored_as_utc(client, admin_headers):
++    body = client.post(
++        "/api/events",
++        json=event_payload(starts_at="2027-01-08T19:30:00+05:30"),
++        headers=admin_headers,
++    ).json()
++
++    assert body["starts_at"].startswith("2027-01-08T14:00:00")
+-- 
+2.43.0
+

@@ -1,0 +1,112 @@
+From 1ec8f350950c77cdba50521eed2a8ab182e83971 Mon Sep 17 00:00:00 2001
+From: Yash <yash@example.com>
+Date: Sun, 13 Dec 2026 16:17:52 +0530
+Subject: [PATCH 04/11] feat(events): enforce unique normalised event codes,
+ future dates and field validation (green)
+
+Co-authored-by: Claude <noreply@anthropic.com>
+---
+ backend/app/routers/events.py         |  7 ++++++-
+ backend/app/schemas.py                |  7 +++++++
+ backend/app/services/event_service.py | 29 ++++++++++++++++++++++++++-
+ 3 files changed, 41 insertions(+), 2 deletions(-)
+
+diff --git a/backend/app/routers/events.py b/backend/app/routers/events.py
+index ee445c3..86f585d 100644
+--- a/backend/app/routers/events.py
++++ b/backend/app/routers/events.py
+@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
+ 
+ from app.clock import Clock, get_clock
+ from app.database import get_db
+-from app.deps import require_admin
++from app.deps import get_current_user, require_admin
+ from app.models import Event
+ from app.schemas import EventCreate, EventOut
+ from app.services.event_service import EventService
+@@ -24,3 +24,8 @@ def get_event_service(db: Session = Depends(get_db), clock: Clock = Depends(get_
+ )
+ def create_event(payload: EventCreate, service: EventService = Depends(get_event_service)) -> Event:
+     return service.create(payload)
++
++
++@router.get("", response_model=list[EventOut], dependencies=[Depends(get_current_user)])
++def list_events(service: EventService = Depends(get_event_service)) -> list[Event]:
++    return service.list_all()
+diff --git a/backend/app/schemas.py b/backend/app/schemas.py
+index 819efb8..8c0fb2a 100644
+--- a/backend/app/schemas.py
++++ b/backend/app/schemas.py
+@@ -49,6 +49,8 @@ class TokenResponse(BaseModel):
+ # --- events -------------------------------------------------------------
+ 
+ class EventCreate(BaseModel):
++    model_config = ConfigDict(str_strip_whitespace=True)
++
+     event_code: str = Field(min_length=1, max_length=50)
+     name: str = Field(min_length=1, max_length=200)
+     venue: str = Field(min_length=1, max_length=200)
+@@ -59,6 +61,11 @@ class EventCreate(BaseModel):
+ 
+     _normalise_starts_at = field_validator("starts_at")(_as_utc)
+ 
++    @field_validator("event_code")
++    @classmethod
++    def _upper_code(cls, value: str) -> str:
++        return value.upper()
++
+ 
+ class EventOut(BaseModel):
+     model_config = ConfigDict(from_attributes=True)
+diff --git a/backend/app/services/event_service.py b/backend/app/services/event_service.py
+index 307b6b0..638ffa6 100644
+--- a/backend/app/services/event_service.py
++++ b/backend/app/services/event_service.py
+@@ -1,7 +1,10 @@
+ """Event management use cases."""
++from sqlalchemy import select
++from sqlalchemy.exc import IntegrityError
+ from sqlalchemy.orm import Session
+ 
+ from app.clock import Clock
++from app.errors import ConflictError, DomainError
+ from app.models import Event
+ from app.schemas import EventCreate
+ 
+@@ -12,8 +15,32 @@ class EventService:
+         self.clock = clock
+ 
+     def create(self, data: EventCreate) -> Event:
++        self._ensure_in_future(data.starts_at)
++        self._ensure_code_is_free(data.event_code)
++
+         event = Event(**data.model_dump())
+         self.db.add(event)
+-        self.db.commit()
++        self._commit_or_conflict(data.event_code)
+         self.db.refresh(event)
+         return event
++
++    def list_all(self) -> list[Event]:
++        return list(self.db.scalars(select(Event)))
++
++    # --- rules -------------------------------------------------------------
++
++    def _ensure_in_future(self, starts_at) -> None:
++        if starts_at <= self.clock.now():
++            raise DomainError("Event date and time must be in the future")
++
++    def _ensure_code_is_free(self, code: str) -> None:
++        if self.db.scalar(select(Event.id).where(Event.event_code == code)) is not None:
++            raise ConflictError(f"Event code '{code}' already exists")
++
++    def _commit_or_conflict(self, code: str) -> None:
++        """Commit, translating a unique-constraint race into a clean 409."""
++        try:
++            self.db.commit()
++        except IntegrityError:
++            self.db.rollback()
++            raise ConflictError(f"Event code '{code}' already exists")
+-- 
+2.43.0
+
